@@ -41,12 +41,19 @@ from time import sleep, monotonic
 import json
 import subprocess
 import shlex
+import shutil
 import logging
 import traceback
 import atexit
 import signal
 import faulthandler
 import threading
+
+WAYLAND_CLIPBOARD = (
+    sys.platform == 'linux' and os.environ.get('WAYLAND_DISPLAY')
+    and shutil.which('wl-copy') and shutil.which('wl-paste')
+)
+CLIPBOARD_TIMEOUT_SECONDS = 3
 
 LOG_DIRECTORY = SCRIPT_DIRECTORY
 if sys.platform == 'win32' and os.environ.get('LOCALAPPDATA'):
@@ -210,13 +217,18 @@ if 'hotkeys' in config:
     if platform.system() == 'Linux' and 'linux' in config['hotkeys']:
         data.hotkeys = config['hotkeys']['linux']
 
-def replaceNow(source, target):
-    # print((len(source)+1))
-    sleep(0.5*data.delay)
-    for x in range(len(source)):
-        keyboard.send('backspace')
-        sleep(0.01*data.delay)
+def copy_to_clipboard(text):
+    if not WAYLAND_CLIPBOARD:
+        pyperclip.copy(text)
+        return
+    command = ['wl-copy'] if text else ['wl-copy', '--clear']
+    subprocess.run(command, input=text.encode('utf-8'), check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=CLIPBOARD_TIMEOUT_SECONDS)
 
+
+def replaceNow(source, target):
+    sleep(0.5*data.delay)
     autoenter = False
     # only strip the trailing \r; the previous implementation passed rfind() as the
     # replace-count which could wipe \r characters in the middle of the string too
@@ -224,19 +236,28 @@ def replaceNow(source, target):
         target = target[:-1]
         autoenter = True
 
-    # protect the clipboard round-trip: pyperclip can raise on linux/wsl when
-    # xclip/xsel is missing or the wayland clipboard is busy, and an unhandled
-    # exception here kills the keyboard hook thread until restart
     curClipboard = ''
     try:
-        curClipboard = pyperclip.paste()
+        if WAYLAND_CLIPBOARD:
+            previous = subprocess.run(['wl-paste', '-n', '-t', 'text'],
+                                      capture_output=True, timeout=CLIPBOARD_TIMEOUT_SECONDS)
+            if previous.returncode != 1 or previous.stdout or previous.stderr.strip() != b'Nothing is copied':
+                previous.check_returncode()
+            curClipboard = previous.stdout.decode('utf-8')
+        else:
+            curClipboard = pyperclip.paste()
     except Exception:
-        log_exception('replaceNow:pyperclip.paste')
+        log_exception('replaceNow:clipboard.paste')
+        if WAYLAND_CLIPBOARD:
+            return
     try:
-        pyperclip.copy(target)
+        copy_to_clipboard(target)
     except Exception:
-        log_exception('replaceNow:pyperclip.copy')
+        log_exception('replaceNow:clipboard.copy')
         return
+    for _ in source:
+        keyboard.send('backspace')
+        sleep(0.01*data.delay)
     sleep(0.5*data.delay)
     # print(platform.system())
     if platform.system() == 'Windows':
@@ -251,9 +272,9 @@ def replaceNow(source, target):
     sleep(0.25)
     # restore clipboard
     try:
-        pyperclip.copy(curClipboard)
+        copy_to_clipboard(curClipboard)
     except Exception:
-        log_exception('replaceNow:pyperclip.copy(restore)')
+        log_exception('replaceNow:clipboard.copy(restore)')
 
 def handler(event):
     # outer try/except ensures a single bad event cannot kill the keyboard
