@@ -241,8 +241,11 @@ def replaceNow(source, target):
         if WAYLAND_CLIPBOARD:
             previous = subprocess.run(['wl-paste', '-n', '-t', 'text'],
                                       capture_output=True, timeout=CLIPBOARD_TIMEOUT_SECONDS)
-            if previous.returncode != 1 or previous.stdout or previous.stderr.strip() != b'Nothing is copied':
-                previous.check_returncode()
+            stderr = previous.stderr.strip()
+            if previous.returncode and (previous.returncode != 1 or previous.stdout or stderr != b'Nothing is copied'):
+                logging.error('replaceNow:clipboard.paste: wl-paste exited with status %d: %.300r',
+                              previous.returncode, stderr)
+                return
             curClipboard = previous.stdout.decode('utf-8')
         else:
             curClipboard = pyperclip.paste()

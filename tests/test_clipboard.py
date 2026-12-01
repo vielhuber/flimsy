@@ -14,9 +14,11 @@ class WaylandClipboardTest(unittest.TestCase):
                      and node.name in {'copy_to_clipboard', 'replaceNow'}]
         self.keyboard = Mock()
         self.log_exception = Mock()
+        self.logging = Mock()
         context = {
             'subprocess': subprocess, 'WAYLAND_CLIPBOARD': True, 'CLIPBOARD_TIMEOUT_SECONDS': 3,
             'data': SimpleNamespace(delay=1), 'sleep': lambda _: None, 'keyboard': self.keyboard,
+            'logging': self.logging,
             'log_exception': self.log_exception, 'platform': SimpleNamespace(system=lambda: 'Linux'),
         }
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), 'exec'), context)
@@ -34,6 +36,20 @@ class WaylandClipboardTest(unittest.TestCase):
                 with patch.object(subprocess, 'run', side_effect=run):
                     self.replace('key', 'snippet\r')
                 self.keyboard.send.assert_not_called()
+
+    def test_paste_failure_logs_stderr_and_preserves_the_typed_shortcut(self):
+        command = ['wl-paste', '-n', '-t', 'text']
+        error = b'Clipboard content is not available as text'
+        failed = subprocess.CompletedProcess(command, 1, b'clipboard data', error + b'\n')
+        with patch.object(subprocess, 'run', return_value=failed) as run:
+            self.replace('key', 'snippet')
+
+        run.assert_called_once_with(command, capture_output=True, timeout=3)
+        self.keyboard.send.assert_not_called()
+        self.logging.error.assert_called_once()
+        message, *arguments = self.logging.error.call_args.args
+        self.assertIn(error.decode(), message % tuple(arguments))
+        self.assertNotIn('clipboard data', message % tuple(arguments))
 
     def test_copy_before_typing_and_restore_an_empty_clipboard(self):
         original = subprocess.CompletedProcess(['wl-paste'], 1, b'', b'Nothing is copied\n')
