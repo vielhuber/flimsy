@@ -39,7 +39,7 @@ class WaylandClipboardTest(unittest.TestCase):
 
     def test_paste_failure_logs_stderr_and_preserves_the_typed_shortcut(self):
         command = ['wl-paste', '-n', '-t', 'text']
-        error = b'Clipboard content is not available as text'
+        error = b'Failed to connect to a Wayland server'
         failed = subprocess.CompletedProcess(command, 1, b'clipboard data', error + b'\n')
         with patch.object(subprocess, 'run', return_value=failed) as run:
             self.replace('key', 'snippet')
@@ -50,6 +50,21 @@ class WaylandClipboardTest(unittest.TestCase):
         message, *arguments = self.logging.error.call_args.args
         self.assertIn(error.decode(), message % tuple(arguments))
         self.assertNotIn('clipboard data', message % tuple(arguments))
+
+    def test_pastes_with_an_image_in_the_clipboard(self):
+        original = subprocess.CompletedProcess(
+            ['wl-paste'], 1, b'',
+            b'Clipboard content is not available as requested type "text"\n'
+            b'Use "wl-paste --list-types" to view available types.\n',
+        )
+        complete = subprocess.CompletedProcess(['wl-copy'], 0)
+        with patch.object(subprocess, 'run', side_effect=[original, complete, complete]) as run:
+            self.replace('a', 'snippet')
+
+        self.assertEqual([call('backspace'), call('ctrl+shift+v')], self.keyboard.send.call_args_list)
+        self.assertEqual([['wl-copy'], ['wl-copy', '--clear']], [entry.args[0] for entry in run.call_args_list[1:]])
+        self.assertEqual([b'snippet', b''], [entry.kwargs['input'] for entry in run.call_args_list[1:]])
+        self.logging.error.assert_not_called()
 
     def test_copy_before_typing_and_restore_an_empty_clipboard(self):
         original = subprocess.CompletedProcess(['wl-paste'], 1, b'', b'Nothing is copied\n')

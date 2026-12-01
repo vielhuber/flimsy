@@ -242,7 +242,11 @@ def replaceNow(source, target):
             previous = subprocess.run(['wl-paste', '-n', '-t', 'text'],
                                       capture_output=True, timeout=CLIPBOARD_TIMEOUT_SECONDS)
             stderr = previous.stderr.strip()
-            if previous.returncode and (previous.returncode != 1 or previous.stdout or stderr != b'Nothing is copied'):
+            no_text = previous.returncode == 1 and not previous.stdout and (
+                stderr == b'Nothing is copied'
+                or stderr.partition(b'\n')[0] == b'Clipboard content is not available as requested type "text"'
+            )
+            if previous.returncode and not no_text:
                 logging.error('replaceNow:clipboard.paste: wl-paste exited with status %d: %.300r',
                               previous.returncode, stderr)
                 return
