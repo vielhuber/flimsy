@@ -228,7 +228,8 @@ def copy_to_clipboard(text):
 
 
 def replaceNow(source, target):
-    sleep(0.5*data.delay)
+    if not WAYLAND_CLIPBOARD:
+        sleep(0.5*data.delay)
     autoenter = False
     # only strip the trailing \r; the previous implementation passed rfind() as the
     # replace-count which could wipe \r characters in the middle of the string too
@@ -255,33 +256,43 @@ def replaceNow(source, target):
             curClipboard = pyperclip.paste()
     except Exception:
         log_exception('replaceNow:clipboard.paste')
-        if WAYLAND_CLIPBOARD:
-            return
+        return
+    input_queue = keyboard._listener.queue
+    if not input_queue.empty():
+        logging.info('replacement cancelled: newer keyboard input')
+        return
     try:
         copy_to_clipboard(target)
     except Exception:
         log_exception('replaceNow:clipboard.copy')
         return
-    for _ in source:
-        keyboard.send('backspace')
-        sleep(0.01*data.delay)
-    sleep(0.5*data.delay)
-    # print(platform.system())
-    if platform.system() == 'Windows':
-        keyboard.send('ctrl+v')
-    if platform.system() == 'Darwin':
-        keyboard.send('command+v')
-    if platform.system() == 'Linux':
-        keyboard.send('ctrl+shift+v')
-    if autoenter:
-        sleep(0.5*data.delay)
-        keyboard.send('enter')
-    sleep(0.25)
-    # restore clipboard
     try:
-        copy_to_clipboard(curClipboard)
-    except Exception:
-        log_exception('replaceNow:clipboard.copy(restore)')
+        if WAYLAND_CLIPBOARD:
+            # wl-copy may briefly take keyboard focus until its Wayland surface is destroyed.
+            sleep(0.5*data.delay)
+        if not input_queue.empty():
+            logging.info('replacement cancelled: newer keyboard input')
+            return
+        data.events = []
+        for _ in source:
+            keyboard.send('backspace')
+            sleep(0.01*data.delay)
+        sleep(0.5*data.delay)
+        if platform.system() == 'Windows':
+            keyboard.send('ctrl+v')
+        if platform.system() == 'Darwin':
+            keyboard.send('command+v')
+        if platform.system() == 'Linux':
+            keyboard.send('ctrl+shift+v')
+        if autoenter:
+            sleep(0.5*data.delay)
+            keyboard.send('enter')
+        sleep(0.25)
+    finally:
+        try:
+            copy_to_clipboard(curClipboard)
+        except Exception:
+            log_exception('replaceNow:clipboard.copy(restore)')
 
 def handler(event):
     # outer try/except ensures a single bad event cannot kill the keyboard
@@ -325,10 +336,6 @@ def _handler_impl(event):
     if event.event_type == keyboard.KEY_UP and name not in data.triggers:
         return
 
-    command = ''.join(list(keyboard.get_typed_strings(data.events)))
-    if platform.system() == 'Linux':
-        command = command.replace('\u2212', '-')
-
     if event.name == 'enter':
         data.events = []
         # print('clearing events')
@@ -342,6 +349,10 @@ def _handler_impl(event):
     if previous is None or previous.name != name or previous.event_type != keyboard.KEY_DOWN:
         return
 
+    command = ''.join(keyboard.get_typed_strings(data.events))
+    if platform.system() == 'Linux':
+        command = command.replace('\u2212', '-')
+
     # on macos " is considered as 2; fix this!
     if platform.system() == 'Darwin' and command.find(' 2') > -1:
         command = command.replace(' 2', ' "')
@@ -353,6 +364,8 @@ def _handler_impl(event):
 
         identifier = data__key.split(' ')[0]
         pos = command.rfind(identifier)
+        if pos == -1 or (pos > 0 and (command[pos - 1].isalnum() or command[pos - 1] == '_')):
+            continue
         cur = pos
         source = data__key.split(' ')
         target = ['']
@@ -361,9 +374,6 @@ def _handler_impl(event):
         replace = True
         search_command = command[pos:]
         final_command = data__value
-
-        if pos == -1:
-            continue
 
         while(cur < len(command)):
             char = command[cur:cur+1]
@@ -407,8 +417,6 @@ def _handler_impl(event):
 
         logging.info('replace match=%r placeholders=%r', data__key, placeholder)
         replaceNow(search_command, final_command)
-        data.events = []
-        # print('clearing events')
         break
 
 
