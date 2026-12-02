@@ -17,7 +17,10 @@ class WaylandClipboardTest(unittest.TestCase):
         self.keyboard._listener.queue = Queue()
         self.log_exception = Mock()
         self.logging = Mock()
-        self.data = SimpleNamespace(delay=1)
+        self.data = SimpleNamespace(delay=1, timeout=60, events=[], timer=None, event_buffer_limit=100,
+                                    triggers=['ctrl'], replacements={'ssh example': 'ssh -p 22 example\r'})
+        self.keyboard.KEY_DOWN = 'down'
+        self.keyboard.KEY_UP = 'up'
         context = {
             'subprocess': subprocess, 'WAYLAND_CLIPBOARD': True, 'CLIPBOARD_TIMEOUT_SECONDS': 3,
             'data': self.data, 'sleep': lambda _: None, 'keyboard': self.keyboard,
@@ -118,11 +121,6 @@ class WaylandClipboardTest(unittest.TestCase):
         self.assertEqual(b'previous', run_command.call_args.kwargs['input'])
 
     def test_does_not_expand_a_shortcut_embedded_in_a_longer_word(self):
-        self.data.event_buffer_limit = 100
-        self.data.triggers = ['ctrl']
-        self.data.replacements = {'ssh example': 'ssh -p 22 example\r'}
-        self.keyboard.KEY_DOWN = 'down'
-        self.keyboard.KEY_UP = 'up'
         self.context['replaceNow'] = Mock()
         for typed, should_expand in [('sssh example', False), ('ssh example', True)]:
             with self.subTest(typed=typed):
@@ -132,6 +130,30 @@ class WaylandClipboardTest(unittest.TestCase):
                 self.keyboard.get_typed_strings.return_value = [typed]
                 self.context['_handler_impl'](SimpleNamespace(name='ctrl', event_type='up', time=1))
                 self.assertEqual(should_expand, self.context['replaceNow'].called)
+
+    def test_ctrl_tap_accepts_a_late_key_release_and_rejects_a_chord(self):
+        replace = Mock()
+        self.context['replaceNow'] = replace
+        self.keyboard.get_typed_strings.return_value = ['ssh example']
+        for intervening_events, should_expand in [(['up'], True), (['down', 'up'], False)]:
+            with self.subTest(intervening_events=intervening_events):
+                replace.reset_mock()
+                self.data.events = [SimpleNamespace(name='ctrl', event_type='down')]
+                self.data.events.extend(SimpleNamespace(name='e', event_type=kind) for kind in intervening_events)
+                self.context['_handler_impl'](SimpleNamespace(name='ctrl', event_type='up', time=1))
+                self.assertEqual(should_expand, replace.called)
+
+    def test_tab_separates_shortcut_from_earlier_input(self):
+        replace = Mock()
+        self.context['replaceNow'] = replace
+        self.keyboard.get_typed_strings.side_effect = lambda events: (
+            ['earlier', 'ssh example']
+            if any(event.name == 'tab' and event.event_type == 'down' for event in events)
+            else ['ssh example']
+        )
+        for name, kind in [('tab', 'down'), ('tab', 'up'), ('ctrl', 'down'), ('ctrl', 'up')]:
+            self.context['_handler_impl'](SimpleNamespace(name=name, event_type=kind, time=1))
+        replace.assert_called_once_with('ssh example', 'ssh -p 22 example\r')
 
     def test_copy_before_typing_and_restore_an_empty_clipboard(self):
         original = subprocess.CompletedProcess(['wl-paste'], 1, b'', b'Nothing is copied\n')

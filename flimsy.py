@@ -287,6 +287,7 @@ def replaceNow(source, target):
         if autoenter:
             sleep(0.5*data.delay)
             keyboard.send('enter')
+        logging.info('replacement keystrokes sent')
         sleep(0.25)
     finally:
         try:
@@ -323,6 +324,12 @@ def _handler_impl(event):
         # print('clearing events')
     data.timer = event.time
 
+    if event.event_type == keyboard.KEY_DOWN and name in (
+        'enter', 'tab', 'esc', 'escape', 'left', 'right', 'up', 'down', 'home', 'end', 'page up', 'page down'
+    ):
+        data.events = []
+        return
+
     if len(data.events) >= data.event_buffer_limit:
         logging.warning(
             'keyboard event buffer reset: limit=%d',
@@ -333,19 +340,16 @@ def _handler_impl(event):
 
     data.events.append(event)
 
-    if event.event_type == keyboard.KEY_UP and name not in data.triggers:
-        return
-
-    if event.name == 'enter':
-        data.events = []
-        # print('clearing events')
-
     if event.event_type != keyboard.KEY_UP or name not in data.triggers:
         return
 
     # only a solo tap triggers: altgr (e.g. "~" on german layouts) arrives as "alt gr"
     # on linux and with a synthetic ctrl on windows, followed by the typed character
-    previous = data.events[-2] if len(data.events) > 1 else None
+    previous = next(
+        (earlier for earlier in reversed(data.events[:-1])
+         if earlier.event_type == keyboard.KEY_DOWN or earlier.name in data.triggers),
+        None,
+    )
     if previous is None or previous.name != name or previous.event_type != keyboard.KEY_DOWN:
         return
 
@@ -417,7 +421,9 @@ def _handler_impl(event):
 
         logging.info('replace match=%r placeholders=%r', data__key, placeholder)
         replaceNow(search_command, final_command)
-        break
+        return
+
+    logging.info('replacement trigger did not match a shortcut')
 
 
 keyboard.hook(handler)
