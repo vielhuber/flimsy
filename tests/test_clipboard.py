@@ -22,7 +22,7 @@ class WaylandClipboardTest(unittest.TestCase):
         self.keyboard.KEY_DOWN = 'down'
         self.keyboard.KEY_UP = 'up'
         context = {
-            'subprocess': subprocess, 'WAYLAND_CLIPBOARD': True, 'CLIPBOARD_TIMEOUT_SECONDS': 3,
+            'subprocess': subprocess, 'WAYLAND_CLIPBOARD': True, 'XWAYLAND_CLIPBOARD': False, 'CLIPBOARD_TIMEOUT_SECONDS': 3,
             'data': self.data, 'sleep': lambda _: None, 'keyboard': self.keyboard,
             'logging': self.logging,
             'log_exception': self.log_exception, 'platform': SimpleNamespace(system=lambda: 'Linux'),
@@ -154,6 +154,43 @@ class WaylandClipboardTest(unittest.TestCase):
         for name, kind in [('tab', 'down'), ('tab', 'up'), ('ctrl', 'down'), ('ctrl', 'up')]:
             self.context['_handler_impl'](SimpleNamespace(name=name, event_type=kind, time=1))
         replace.assert_called_once_with('ssh example', 'ssh -p 22 example\r')
+
+    def test_paste_chord_does_not_prefix_the_next_shortcut(self):
+        replace = Mock()
+        self.context['replaceNow'] = replace
+        self.keyboard.get_typed_strings.side_effect = lambda events: [
+            ''.join(event.name for event in events if event.event_type == 'down' and len(event.name) == 1)
+        ]
+        self.data.replacements = {'alias': 'snippet'}
+        events = [('ctrl', 'down'), ('v', 'down'), ('v', 'up'), ('ctrl', 'up')]
+        events += [(key, kind) for key in 'alias' for kind in ('down', 'up')]
+        events += [('ctrl', 'down'), ('ctrl', 'up')]
+        for name, kind in events:
+            self.context['_handler_impl'](SimpleNamespace(name=name, event_type=kind, time=1))
+        replace.assert_called_once_with('alias', 'snippet')
+
+    def test_xwayland_clipboard_preserves_text_or_clears_non_text(self):
+        self.context['XWAYLAND_CLIPBOARD'] = True
+        for previous in ('Grüße\n'.encode(), b''):
+            with self.subTest(previous=bool(previous)):
+                self.keyboard.send.reset_mock()
+                result = subprocess.CompletedProcess(['xsel'], 0, previous, b'')
+                complete = subprocess.CompletedProcess(['xsel'], 0)
+                with patch.object(subprocess, 'run', side_effect=[result, complete, complete]) as run:
+                    self.replace('a', 'snippet')
+                options = {'check': True, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'timeout': 3}
+                self.assertEqual([
+                    call(['xsel', '--clipboard', '--output'], capture_output=True, check=True, timeout=3),
+                    call(['xsel', '--clipboard', '--input'], input=b'snippet', **options),
+                    call(['xsel', '--clipboard', '--input' if previous else '--clear'], input=previous, **options),
+                ], run.call_args_list)
+                self.assertEqual([call('backspace'), call('ctrl+shift+v')], self.keyboard.send.call_args_list)
+
+    def test_xwayland_clipboard_read_failure_preserves_shortcut(self):
+        self.context['XWAYLAND_CLIPBOARD'] = True
+        with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired(['xsel'], 3)):
+            self.replace('a', 'snippet')
+        self.keyboard.send.assert_not_called()
 
     def test_copy_before_typing_and_restore_an_empty_clipboard(self):
         original = subprocess.CompletedProcess(['wl-paste'], 1, b'', b'Nothing is copied\n')

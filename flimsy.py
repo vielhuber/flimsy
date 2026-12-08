@@ -49,6 +49,11 @@ import signal
 import faulthandler
 import threading
 
+XWAYLAND_CLIPBOARD = (
+    sys.platform == 'linux' and os.environ.get('WAYLAND_DISPLAY') and os.environ.get('DISPLAY')
+    and 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper().split(':')
+    and shutil.which('xsel')
+)
 WAYLAND_CLIPBOARD = (
     sys.platform == 'linux' and os.environ.get('WAYLAND_DISPLAY')
     and shutil.which('wl-copy') and shutil.which('wl-paste')
@@ -172,6 +177,7 @@ logging.info(
     sys.argv[1],
     LOG_PATH,
 )
+logging.info('clipboard backend: %s', 'xsel' if XWAYLAND_CLIPBOARD else 'wl-clipboard' if WAYLAND_CLIPBOARD else 'pyperclip')
 
 data = Data()
 data.events = []
@@ -218,17 +224,20 @@ if 'hotkeys' in config:
         data.hotkeys = config['hotkeys']['linux']
 
 def copy_to_clipboard(text):
-    if not WAYLAND_CLIPBOARD:
+    if XWAYLAND_CLIPBOARD:
+        command = ['xsel', '--clipboard', '--input' if text else '--clear']
+    elif WAYLAND_CLIPBOARD:
+        command = ['wl-copy'] if text else ['wl-copy', '--clear']
+    else:
         pyperclip.copy(text)
         return
-    command = ['wl-copy'] if text else ['wl-copy', '--clear']
     subprocess.run(command, input=text.encode('utf-8'), check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    timeout=CLIPBOARD_TIMEOUT_SECONDS)
 
 
 def replaceNow(source, target):
-    if not WAYLAND_CLIPBOARD:
+    if not (WAYLAND_CLIPBOARD or XWAYLAND_CLIPBOARD):
         sleep(0.5*data.delay)
     autoenter = False
     # only strip the trailing \r; the previous implementation passed rfind() as the
@@ -239,7 +248,11 @@ def replaceNow(source, target):
 
     curClipboard = ''
     try:
-        if WAYLAND_CLIPBOARD:
+        if XWAYLAND_CLIPBOARD:
+            previous = subprocess.run(['xsel', '--clipboard', '--output'], capture_output=True,
+                                      check=True, timeout=CLIPBOARD_TIMEOUT_SECONDS)
+            curClipboard = previous.stdout.decode('utf-8')
+        elif WAYLAND_CLIPBOARD:
             previous = subprocess.run(['wl-paste', '-n', '-t', 'text'],
                                       capture_output=True, timeout=CLIPBOARD_TIMEOUT_SECONDS)
             stderr = previous.stderr.strip()
@@ -267,8 +280,8 @@ def replaceNow(source, target):
         log_exception('replaceNow:clipboard.copy')
         return
     try:
-        if WAYLAND_CLIPBOARD:
-            # wl-copy may briefly take keyboard focus until its Wayland surface is destroyed.
+        if WAYLAND_CLIPBOARD or XWAYLAND_CLIPBOARD:
+            # Let the Wayland compositor publish the selection and return focus if needed.
             sleep(0.5*data.delay)
         if not input_queue.empty():
             logging.info('replacement cancelled: newer keyboard input')
@@ -351,6 +364,10 @@ def _handler_impl(event):
         None,
     )
     if previous is None or previous.name != name or previous.event_type != keyboard.KEY_DOWN:
+        if (previous is not None and previous.event_type == keyboard.KEY_DOWN
+                and previous.name.lower() == 'v' and name != 'alt gr'):
+            # Pasting invalidates the buffered text; the paste key is not itself typed text.
+            data.events = []
         return
 
     command = ''.join(keyboard.get_typed_strings(data.events))
