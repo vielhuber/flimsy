@@ -18,9 +18,13 @@ class WaylandClipboardTest(unittest.TestCase):
         self.log_exception = Mock()
         self.logging = Mock()
         self.data = SimpleNamespace(delay=1, timeout=60, events=[], timer=None, event_buffer_limit=100,
-                                    triggers=['ctrl'], replacements={'ssh example': 'ssh -p 22 example\r'})
+                                    triggers=['ctrl', 'right ctrl', 'command', 'alt gr'], modifiers=set(),
+                                    solo_trigger=None, replacements={'ssh example': 'ssh -p 22 example\r'})
         self.keyboard.KEY_DOWN = 'down'
         self.keyboard.KEY_UP = 'up'
+        self.keyboard.get_typed_strings = Mock(wraps=lambda events: [
+            ''.join(event.name for event in events if event.event_type == 'down' and len(event.name) == 1)
+        ])
         context = {
             'subprocess': subprocess, 'WAYLAND_CLIPBOARD': True, 'XWAYLAND_CLIPBOARD': False, 'CLIPBOARD_TIMEOUT_SECONDS': 3,
             'data': self.data, 'sleep': lambda _: None, 'keyboard': self.keyboard,
@@ -120,15 +124,19 @@ class WaylandClipboardTest(unittest.TestCase):
         self.keyboard.send.assert_not_called()
         self.assertEqual(b'previous', run_command.call_args.kwargs['input'])
 
+    def send_events(self, events):
+        for name, kind in events:
+            self.context['_handler_impl'](SimpleNamespace(name=name, event_type=kind, time=1))
+
     def test_does_not_expand_a_shortcut_embedded_in_a_longer_word(self):
         self.context['replaceNow'] = Mock()
         for typed, should_expand in [('sssh example', False), ('ssh example', True)]:
             with self.subTest(typed=typed):
                 self.context['replaceNow'].reset_mock()
-                self.data.events = [SimpleNamespace(name='ctrl', event_type='down')]
+                self.data.events = []
                 self.data.timer = None
                 self.keyboard.get_typed_strings.return_value = [typed]
-                self.context['_handler_impl'](SimpleNamespace(name='ctrl', event_type='up', time=1))
+                self.send_events([('ctrl', 'down'), ('ctrl', 'up')])
                 self.assertEqual(should_expand, self.context['replaceNow'].called)
 
     def test_ctrl_tap_accepts_a_late_key_release_and_rejects_a_chord(self):
@@ -138,9 +146,8 @@ class WaylandClipboardTest(unittest.TestCase):
         for intervening_events, should_expand in [(['up'], True), (['down', 'up'], False)]:
             with self.subTest(intervening_events=intervening_events):
                 replace.reset_mock()
-                self.data.events = [SimpleNamespace(name='ctrl', event_type='down')]
-                self.data.events.extend(SimpleNamespace(name='e', event_type=kind) for kind in intervening_events)
-                self.context['_handler_impl'](SimpleNamespace(name='ctrl', event_type='up', time=1))
+                self.data.events = []
+                self.send_events([('ctrl', 'down')] + [('e', kind) for kind in intervening_events] + [('ctrl', 'up')])
                 self.assertEqual(should_expand, replace.called)
 
     def test_tab_separates_shortcut_from_earlier_input(self):
@@ -151,23 +158,49 @@ class WaylandClipboardTest(unittest.TestCase):
             if any(event.name == 'tab' and event.event_type == 'down' for event in events)
             else ['ssh example']
         )
-        for name, kind in [('tab', 'down'), ('tab', 'up'), ('ctrl', 'down'), ('ctrl', 'up')]:
-            self.context['_handler_impl'](SimpleNamespace(name=name, event_type=kind, time=1))
+        self.send_events([('tab', 'down'), ('tab', 'up'), ('ctrl', 'down'), ('ctrl', 'up')])
         replace.assert_called_once_with('ssh example', 'ssh -p 22 example\r')
 
-    def test_paste_chord_does_not_prefix_the_next_shortcut(self):
+    def test_command_chords_do_not_prefix_the_next_shortcut(self):
         replace = Mock()
         self.context['replaceNow'] = replace
-        self.keyboard.get_typed_strings.side_effect = lambda events: [
-            ''.join(event.name for event in events if event.event_type == 'down' and len(event.name) == 1)
-        ]
         self.data.replacements = {'alias': 'snippet'}
-        events = [('ctrl', 'down'), ('v', 'down'), ('v', 'up'), ('ctrl', 'up')]
-        events += [(key, kind) for key in 'alias' for kind in ('down', 'up')]
-        events += [('ctrl', 'down'), ('ctrl', 'up')]
-        for name, kind in events:
-            self.context['_handler_impl'](SimpleNamespace(name=name, event_type=kind, time=1))
-        replace.assert_called_once_with('alias', 'snippet')
+        for keys in [('ctrl', 'c'), ('ctrl', 'v'), ('ctrl', 'a'), ('right ctrl', 'x'),
+                     ('ctrl', 'shift', 's'), ('shift', 'ctrl', 'z'), ('alt', 'f'),
+                     ('left windows', 'r'), ('command', 's'), ('ctrl', 'f5'), ('ctrl', 'k', 'd')]:
+            for release in (keys, keys[::-1]):
+                with self.subTest(keys=keys, release=release):
+                    replace.reset_mock()
+                    self.data.events = []
+                    events = [('t', 'down'), ('t', 'up')]
+                    events += [(name, 'down') for name in keys]
+                    events += [(name, 'up') for name in release]
+                    events += [(name, kind) for name in 'alias' for kind in ('down', 'up')]
+                    events += [('ctrl', 'down'), ('ctrl', 'up')]
+                    self.send_events(events)
+                    replace.assert_called_once_with('alias', 'snippet')
+
+    def test_text_modifiers_preserve_the_shortcut_and_do_not_trigger_it(self):
+        replace = Mock()
+        self.context['replaceNow'] = replace
+        for modifiers, char in [(('shift',), 'A'), (('alt gr',), '@'), (('ctrl', 'alt gr'), '@')]:
+            with self.subTest(modifiers=modifiers):
+                replace.reset_mock()
+                self.data.events = []
+                self.data.replacements = {'a' + char: 'snippet'}
+                self.send_events([('a', 'down'), ('a', 'up')])
+                self.send_events([(key, 'down') for key in modifiers])
+                self.send_events([(char, 'down'), (char, 'up')])
+                self.send_events([(key, 'up') for key in reversed(modifiers)])
+                replace.assert_not_called()
+                self.send_events([('ctrl', 'down'), ('ctrl', 'up')])
+                replace.assert_called_once_with('a' + char, 'snippet')
+
+    def test_ctrl_with_another_modifier_is_not_a_solo_trigger(self):
+        self.context['replaceNow'] = Mock()
+        self.keyboard.get_typed_strings.return_value = ['ssh example']
+        self.send_events([('shift', 'down'), ('ctrl', 'down'), ('shift', 'up'), ('ctrl', 'up')])
+        self.context['replaceNow'].assert_not_called()
 
     def test_xwayland_clipboard_preserves_text_or_clears_non_text(self):
         self.context['XWAYLAND_CLIPBOARD'] = True

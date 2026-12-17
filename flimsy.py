@@ -181,6 +181,8 @@ logging.info('clipboard backend: %s', 'xsel' if XWAYLAND_CLIPBOARD else 'wl-clip
 
 data = Data()
 data.events = []
+data.modifiers = set()
+data.solo_trigger = None
 data.timeout = config['timeout']
 data.timer = None
 data.event_buffer_limit = max(int(diagnostics_config.get('event_buffer_limit', 2048)), 100)
@@ -329,13 +331,30 @@ def handler(event):
 def _handler_impl(event):
     name = event.name
 
-    if name is None:
-        return
-
     if data.timer and event.time-data.timer > data.timeout:
         data.events = []
-        # print('clearing events')
+        data.modifiers.clear()
+        data.solo_trigger = None
     data.timer = event.time
+
+    if event.event_type == keyboard.KEY_DOWN:
+        data.solo_trigger = name if name in data.triggers and not data.modifiers else None
+        text_modifiers = ('shift', 'left shift', 'right shift', 'alt gr')
+        if platform.system() == 'Darwin':
+            text_modifiers += ('alt', 'left alt', 'right alt', 'right option')
+        if name in data.triggers or name in text_modifiers or name in (
+            'left ctrl', 'alt', 'left alt', 'right alt', 'windows', 'left windows', 'right windows'
+        ):
+            data.modifiers.add(name)
+        # Windows can send a synthetic Ctrl together with AltGr.
+        elif 'alt gr' not in data.modifiers and data.modifiers.difference(text_modifiers):
+            data.events = []
+            return
+    else:
+        data.modifiers.discard(name)
+
+    if name is None:
+        return
 
     if event.event_type == keyboard.KEY_DOWN and name in (
         'enter', 'tab', 'esc', 'escape', 'left', 'right', 'up', 'down', 'home', 'end', 'page up', 'page down'
@@ -353,23 +372,10 @@ def _handler_impl(event):
 
     data.events.append(event)
 
-    if event.event_type != keyboard.KEY_UP or name not in data.triggers:
+    if event.event_type != keyboard.KEY_UP or name != data.solo_trigger:
         return
 
-    # only a solo tap triggers: altgr (e.g. "~" on german layouts) arrives as "alt gr"
-    # on linux and with a synthetic ctrl on windows, followed by the typed character
-    previous = next(
-        (earlier for earlier in reversed(data.events[:-1])
-         if earlier.event_type == keyboard.KEY_DOWN or earlier.name in data.triggers),
-        None,
-    )
-    if previous is None or previous.name != name or previous.event_type != keyboard.KEY_DOWN:
-        if (previous is not None and previous.event_type == keyboard.KEY_DOWN
-                and previous.name.lower() == 'v' and name != 'alt gr'):
-            # Pasting invalidates the buffered text; the paste key is not itself typed text.
-            data.events = []
-        return
-
+    data.solo_trigger = None
     command = ''.join(keyboard.get_typed_strings(data.events))
     if platform.system() == 'Linux':
         command = command.replace('\u2212', '-')
